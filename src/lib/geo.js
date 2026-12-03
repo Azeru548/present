@@ -4,12 +4,21 @@ const GEO_OPTIONS = {
   maximumAge: 0,
 };
 
-const TARGET_ACCURACY_M = 40;
-const WATCH_MS = 10000;
-const CITY_LEVEL_M = 2500;
-const JITTER_M = 20;
+const TARGET_ACCURACY_M = 40; // stop watching early once a fix is this good
+const WATCH_MS = 12000;
+const CITY_LEVEL_M = 2500; // worse than this means there is no real fix at all
+
+// A cached fix is only reused when it is both recent and tight. Anything
+// coarser than this was previously accepted for up to 90 s, which is what made
+// proximity labels look random: one load would use a 1500 m cell-tower fix and
+// the next a 25 m GPS fix.
 const CACHE_KEY = 'present_geo_fix';
-const CACHE_MS = 90_000;
+const CACHE_MS = 30_000;
+const CACHE_MAX_ACCURACY_M = 60;
+
+// Marking is refused above this. A ±200 m fix cannot honestly place a student
+// inside a 50 m circle, and pretending otherwise is how attendance gets abused.
+export const MAX_MARK_ACCURACY_M = 100;
 
 export function getDistance(lat1, lon1, lat2, lon2) {
   const R = 6371e3;
@@ -26,8 +35,9 @@ function readCache() {
   if (typeof sessionStorage === 'undefined') return null;
   try {
     const parsed = JSON.parse(sessionStorage.getItem(CACHE_KEY) || '');
-    if (!parsed?.lat || Date.now() - parsed.at > CACHE_MS) return null;
-    if ((parsed.accuracy || 9999) > CITY_LEVEL_M) return null;
+    if (!Number.isFinite(parsed?.lat) || !Number.isFinite(parsed?.lng)) return null;
+    if (!(Date.now() - parsed.at < CACHE_MS)) return null;
+    if (!(parsed.accuracy > 0) || parsed.accuracy > CACHE_MAX_ACCURACY_M) return null;
     return { lat: parsed.lat, lng: parsed.lng, accuracy: parsed.accuracy };
   } catch {
     return null;
@@ -36,6 +46,7 @@ function readCache() {
 
 function writeCache(pos) {
   if (typeof sessionStorage === 'undefined' || !pos) return;
+  if (!(pos.accuracy > 0) || pos.accuracy > CACHE_MAX_ACCURACY_M) return;
   try {
     sessionStorage.setItem(
       CACHE_KEY,
@@ -65,11 +76,16 @@ function mapGeoError(err) {
 }
 
 function toSample(pos) {
-  return {
-    lat: pos.coords.latitude,
-    lng: pos.coords.longitude,
-    accuracy: Number(pos.coords.accuracy) || 9999,
-  };
+  const c = pos?.coords;
+  const lat = Number(c?.latitude);
+  const lng = Number(c?.longitude);
+  const accuracy = Number(c?.accuracy);
+  // Reject garbage instead of letting NaN leak into distance maths, where it
+  // silently evaluates every comparison as false.
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  if (!Number.isFinite(accuracy) || accuracy <= 0) return null;
+  return { lat, lng, accuracy };
 }
 
 export async function getCurrentPosition({
@@ -112,7 +128,9 @@ export async function getCurrentPosition({
     }
 
     function onPos(raw) {
+      if (settled) return;
       const sample = toSample(raw);
+      if (!sample) return;
       if (!best || sample.accuracy < best.accuracy) {
         best = sample;
         onUpdate?.(best);
@@ -121,6 +139,7 @@ export async function getCurrentPosition({
     }
 
     function onErr(err) {
+      if (settled) return;
       if (err?.code === 1) {
         finish(mapGeoError(err));
         return;
@@ -147,37 +166,78 @@ export function isCityLevel(pos) {
 export function assertUsableLocation(pos) {
   if (isCityLevel(pos)) {
     throw new Error(
-      `Location looks city-wide (±${Math.round(pos?.accuracy || 0)}m), not a campus pin. Turn on location access and try again.`
+      `Location looks city-wide (±${Math.round(pos?.accuracy || 0)}m), not a campus fix. Turn on location access and try again.`
     );
   }
   return pos;
 }
 
-export function isWithinRange(studentPos, sessionPos, maxMeters) {
+/**
+ * Decide whether a fix is inside a session radius.
+ *
+ * The old check added `min(accuracy, 250) + 20 m` to the radius, so a 50 m
+ * classroom accepted students ~190 m away with an indoor fix and ~270 m away
+ * with a poor one — the allowed distance changed with every reading, which is
+ * why proximity looked random.
+ *
+ * A fix is now credited for its own uncertainty, but that credit is capped at
+ * half the radius. A coarse fix therefore cannot stretch the circle more than
+ * 50%, and `MAX_MARK_ACCURACY_M` still refuses to mark on one that is too
+ * coarse to be meaningful.
+ */
+export function evaluateProximity(studentPos, sessionPos, radiusMeters) {
+  const radius = Number(radiusMeters) || 0;
   const distance = getDistance(
     studentPos.lat,
     studentPos.lng,
     sessionPos.lat,
     sessionPos.lng
   );
-  const studentPad = Math.min(Number(studentPos.accuracy) || 0, 250);
-  const allowed = Number(maxMeters) + studentPad + JITTER_M;
+  const accuracy = Number(studentPos.accuracy) || 0;
+  const credit = Math.min(accuracy, Math.max(10, radius * 0.4), radius * 0.5);
+  const limit = radius + credit;
   return {
-    within: distance <= allowed,
+    within: distance <= limit,
     distance: Math.round(distance),
-    accuracy: Math.round(studentPos.accuracy || 0),
-    allowed: Math.round(allowed),
+    accuracy: Math.round(accuracy),
+    radius: Math.round(radius),
+    credit: Math.round(credit),
+    limit: Math.round(limit),
+    // True when the fix is good enough to trust for a mark.
+    reliable: accuracy > 0 && accuracy <= MAX_MARK_ACCURACY_M,
   };
 }
 
+// Backwards-compatible name used by older call sites.
+export function isWithinRange(studentPos, sessionPos, maxMeters) {
+  return evaluateProximity(studentPos, sessionPos, maxMeters);
+}
+
 export function proximityLabel(studentPos, session) {
-  if (!studentPos || !session?.location) return { key: 'unknown', text: 'Location unavailable' };
-  const result = isWithinRange(
+  if (!studentPos || !session?.location) {
+    return { key: 'unknown', text: 'Location unavailable' };
+  }
+  const result = evaluateProximity(
     studentPos,
     session.location,
     session.location.radius
   );
-  if (result.within) return { key: 'in', text: 'In range' };
-  if (result.distance <= session.location.radius * 3) return { key: 'near', text: 'Nearby' };
-  return { key: 'far', text: 'Far from class' };
+  const distance = result.distance;
+  if (result.within) {
+    // Never claim a confident "In range" from a fix that is too coarse to
+    // mean anything — that was the misleading part of the old behaviour.
+    return {
+      key: result.reliable ? 'in' : 'near',
+      text: result.reliable ? 'In range' : `Approx. location (±${result.accuracy} m)`,
+      distance,
+      accuracy: result.accuracy,
+    };
+  }
+  const key = distance <= result.radius * 3 ? 'near' : 'far';
+  return {
+    key,
+    text: key === 'near' ? 'Nearby' : 'Far from class',
+    distance,
+    accuracy: result.accuracy,
+  };
 }

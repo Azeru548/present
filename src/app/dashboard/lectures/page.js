@@ -151,6 +151,7 @@ export default function LecturesPage() {
                     }
                   >
                     {dist.text}
+                    {Number.isFinite(dist.distance) && ` · ~${dist.distance} m`}
                   </span>
                 </div>
               </Link>
