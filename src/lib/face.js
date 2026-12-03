@@ -154,9 +154,9 @@ function isVideoReady(video) {
   );
 }
 
-// Detect a single face via MediaPipe. Returns a plain pixel-space rect
-// { x, y, width, height, imageWidth, imageHeight } or null.
-async function detectFaceRect(video) {
+// Detect a single face via MediaPipe. Returns the raw normalized landmark
+// points plus a pixel-space box, or null.
+async function detectLandmarks(video) {
   const lm = await ensureLandmarker();
   // MediaPipe's face landmarker graph throws "ROI width and height must be > 0"
   // (and logs it via console.error on every call) when handed a frame with no
@@ -207,13 +207,22 @@ async function detectFaceRect(video) {
     return null;
   }
   return {
-    x: minX * w,
-    y: minY * h,
-    width: (maxX - minX) * w,
-    height: (maxY - minY) * h,
-    imageWidth: w,
-    imageHeight: h,
+    points: pts,
+    box: {
+      x: minX * w,
+      y: minY * h,
+      width: (maxX - minX) * w,
+      height: (maxY - minY) * h,
+      imageWidth: w,
+      imageHeight: h,
+    },
   };
+}
+
+// Plain pixel-space rect { x, y, width, height, imageWidth, imageHeight }, or null.
+async function detectFaceRect(video) {
+  const found = await detectLandmarks(video);
+  return found ? found.box : null;
 }
 
 // ---- Embedding (face-api net, aligned the same way as before) ---------------
@@ -277,6 +286,153 @@ async function detectOne(video) {
 function isGoodFrame(detection) {
   if (!detection || !detection.box || !detection.descriptor) return false;
   return detection.box.width >= MIN_FACE_WIDTH;
+}
+
+// ---- Liveness (anti-spoof) -------------------------------------------------
+//
+// A printed photo or a frozen screenshot cannot turn its head or change its
+// distance from the lens, so identity matching is gated behind an active
+// challenge built from two geometric signals. Nothing extra is downloaded and
+// no new model is needed: the same FaceLandmarker output drives both checks.
+//
+// Limits are documented in the README: this stops still media, not a replayed
+// video and not a client that has been tampered with.
+
+const LV_SAMPLE_MS = 70;
+const LV_ACTION_TIMEOUT_MS = 9000;
+const LV_FACE_LOST_MS = 2500;
+const LV_TURN_RATIO = 0.14; // nose offset from the cheek midpoint, in face widths
+const LV_CLOSER_RATIO = 0.12; // face-width growth over the standing baseline
+const LV_CONFIRM_SAMPLES = 2; // consecutive frames needed, so jitter cannot pass
+const LV_SETTLE_MS = 900; // "look at the camera" window that captures the baseline
+
+export const LIVENESS_ACTIONS = {
+  turn: { id: 'turn', label: 'Slowly turn your head to one side' },
+  closer: { id: 'closer', label: 'Move closer to the camera' },
+};
+
+export function randomLivenessChallenge(count = 2) {
+  const pool = [LIVENESS_ACTIONS.turn, LIVENESS_ACTIONS.closer];
+  for (let i = pool.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return pool.slice(0, Math.max(1, Math.min(count, pool.length)));
+}
+
+// Chessboard-normalised landmarks (not pixels) are already y-up agnostic here:
+// only x geometry is used, so mirroring does not matter.
+function livenessMetrics(points) {
+  const nose = points[1];
+  const left = points[234];
+  const right = points[454];
+  if (!nose || !left || !right) return null;
+  const width = Math.abs(right.x - left.x);
+  if (!(width > 0.01)) return null;
+  const centerX = (left.x + right.x) / 2;
+  return { width, yaw: (nose.x - centerX) / width };
+}
+
+/**
+ * Run the challenge in order. Resolves with the completed action ids, or throws
+ * a user-facing error naming the action that did not happen in time.
+ *
+ * The face-width baseline for "move closer" is taken from a short settle phase
+ * before any action, and only ever grows while the student is not already
+ * leaning in. Taking it mid-challenge made a student who leaned in while
+ * turning their head fail the second step for no reason.
+ */
+export async function runLivenessChallenge(
+  video,
+  actions,
+  { onStep, onProgress } = {}
+) {
+  let lastSeen = performance.now();
+
+  async function sample() {
+    const found = await detectLandmarks(video);
+    if (!found) return null;
+    lastSeen = performance.now();
+    const metrics = livenessMetrics(found.points);
+    return metrics || null;
+  }
+
+  // Settle phase: establish how far away the face is, before asking for motion.
+  onStep?.({ index: -1, total: actions.length, action: { id: 'look', label: 'Look straight at the camera' } });
+  let refWidth = 0;
+  const settleUntil = performance.now() + LV_SETTLE_MS;
+  while (performance.now() < settleUntil) {
+    await sleep(LV_SAMPLE_MS);
+    const metrics = await sample();
+    if (metrics) refWidth = Math.max(refWidth, metrics.width);
+  }
+
+  for (let index = 0; index < actions.length; index += 1) {
+    const action = actions[index];
+    onStep?.({ index, total: actions.length, action });
+    const started = performance.now();
+    let hits = 0;
+
+    while (performance.now() - started < LV_ACTION_TIMEOUT_MS) {
+      await sleep(LV_SAMPLE_MS);
+      const metrics = await sample();
+      if (!metrics) {
+        hits = 0;
+        if (performance.now() - lastSeen > LV_FACE_LOST_MS) {
+          throw new Error(
+            'Liveness check failed: your face was lost. Center it in the oval and try again.'
+          );
+        }
+        continue;
+      }
+
+      let matched = false;
+      if (action.id === 'turn') {
+        matched = Math.abs(metrics.yaw) >= LV_TURN_RATIO;
+        // Turning only narrows the projected face, so this keeps the widest
+        // (most frontal) reading without letting a lean-in inflate it.
+        if (!matched) refWidth = Math.max(refWidth, metrics.width);
+      } else if (action.id === 'closer') {
+        // refWidth is frozen here for the same reason: the target must be a
+        // fixed distance, not one that chases the student inward.
+        const base = refWidth || metrics.width;
+        matched = metrics.width >= base * (1 + LV_CLOSER_RATIO);
+      }
+
+      hits = matched ? hits + 1 : 0;
+
+      onProgress?.({
+        index,
+        progress: Math.min(1, (performance.now() - started) / LV_ACTION_TIMEOUT_MS),
+      });
+      if (hits >= LV_CONFIRM_SAMPLES) break;
+    }
+
+    if (hits < LV_CONFIRM_SAMPLES) {
+      throw new Error(
+        `Liveness check failed: ${action.label.toLowerCase()} in time. Try again in better light.`
+      );
+    }
+    // Let the user settle before the next prompt.
+    await sleep(250);
+  }
+
+  return actions.map((a) => a.id);
+}
+
+/**
+ * Convenience wrapper: run a fresh random challenge and finish by asking the
+ * student to face the camera again for the capture burst. Used by both
+ * enrollment and check-in so a stored template can only be created from a live
+ * face, not from a printed photo.
+ */
+export async function verifyLiveness(video, { onStep } = {}) {
+  const challenge = randomLivenessChallenge(2);
+  const completed = await runLivenessChallenge(video, challenge, { onStep });
+  onStep?.({
+    action: { id: 'capture', label: 'Hold still and look at the camera' },
+  });
+  return completed;
 }
 
 // ---- Model loading ---------------------------------------------------------
@@ -694,7 +850,11 @@ export async function saveEnrollment(userId, descriptors) {
   await updateDoc(doc(db, 'users', userId), { faceEnrolled: true });
 }
 
-export async function authenticateFace(userId, videoEl) {
+export async function authenticateFace(
+  userId,
+  videoEl,
+  { onStep, requireLiveness = true } = {}
+) {
   await loadModels();
   const { video, stream } = await getVideo(videoEl);
 
@@ -721,6 +881,16 @@ export async function authenticateFace(userId, videoEl) {
     }
     const storedDescs = stored.map((d) => new Float32Array(d));
 
+    // Liveness first: a still photo must be rejected before any descriptor is
+    // computed, otherwise a photo of the right person would match perfectly.
+    let liveness = null;
+    if (requireLiveness) {
+      liveness = await verifyLiveness(video, { onStep });
+      // Let the head return to centre before the burst that becomes the
+      // descriptor, otherwise a still-turned face produces a poor template.
+      await sleep(400);
+    }
+
     const { descriptor } = await captureDescriptor(video, { samples: BURST_FRAMES });
 
     let bestDistance = Infinity;
@@ -732,7 +902,7 @@ export async function authenticateFace(userId, videoEl) {
     if (bestDistance > MATCH_THRESHOLD) {
       throw new Error('Face does not match. Distance: ' + bestDistance.toFixed(2));
     }
-    return { distance: bestDistance };
+    return { distance: bestDistance, liveness };
   } finally {
     stopVideo(video);
   }

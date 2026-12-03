@@ -8,6 +8,7 @@ import {
   saveEnrollment,
   drawDetections,
   probeFrame,
+  verifyLiveness,
 } from '@/lib/face';
 import { friendlyError } from '@/lib/errors';
 import styles from './FaceEnrollment.module.css';
@@ -29,11 +30,12 @@ export default function FaceEnrollment({ userId, onComplete, onCancel }) {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
-  const [stage, setStage] = useState('starting'); // starting | ready | capturing | success | error
+  const [stage, setStage] = useState('starting'); // starting | ready | liveness | capturing | success | error
   const [message, setMessage] = useState('');
   const [modelProgress, setModelProgress] = useState(null);
   const [quality, setQuality] = useState(null);
   const [sample, setSample] = useState(0);
+  const [livenessHint, setLivenessHint] = useState('');
 
   useEffect(() => {
     let cancelled = false;
@@ -79,9 +81,30 @@ export default function FaceEnrollment({ userId, onComplete, onCancel }) {
   }, [stage]);
 
   async function handleCapture() {
-    setStage('capturing');
     setMessage('');
     setSample(0);
+    // Live check first: otherwise a printed photo could be enrolled as the
+    // template, and every later photo would match it perfectly.
+    setStage('liveness');
+    setLivenessHint('');
+    try {
+      await verifyLiveness(videoRef.current, {
+        onStep: ({ action }) => setLivenessHint(action?.label || ''),
+      });
+    } catch (err) {
+      setLivenessHint('');
+      setStage('ready');
+      const msg = err?.message || '';
+      setMessage(
+        msg.startsWith('Liveness check failed')
+          ? `${msg} Hold your own face in the oval and follow the prompts.`
+          : friendlyError(err, 'Live check failed. Please try again.')
+      );
+      return;
+    }
+    setLivenessHint('');
+    setStage('capturing');
+
     try {
       const descriptors = [];
       for (let i = 0; i < SAMPLES; i += 1) {
@@ -167,6 +190,19 @@ export default function FaceEnrollment({ userId, onComplete, onCancel }) {
             )}
           </div>
         )}
+        {stage === 'liveness' && (
+          <div className={styles.scrim} role="status" aria-live="polite">
+            <p
+              className={styles.muted}
+              style={{ fontWeight: 600, fontSize: 17, color: 'var(--ink)' }}
+            >
+              {livenessHint || 'Checking you are live...'}
+            </p>
+            <p className={styles.muted}>
+              Slowly and clearly — a photo or a still screen cannot do this.
+            </p>
+          </div>
+        )}
         {stage === 'capturing' && (
           <div className={styles.scrim}>
             <span className={styles.spinner} />
@@ -210,8 +246,10 @@ export default function FaceEnrollment({ userId, onComplete, onCancel }) {
       {stage === 'ready' && (
         <>
           <p className={styles.instruction}>
-            Center your face on the oval and look straight at the camera. {SAMPLES}{' '}
-            samples are captured so verification works in more lighting and angles.
+            Center your face on the oval and look straight at the camera. You
+            will turn your head and move closer once to prove you are live,
+            then {SAMPLES} samples are captured so verification works in more
+            lighting and angles.
           </p>
           <button className="btn-success" onClick={handleCapture}>
             Capture Face

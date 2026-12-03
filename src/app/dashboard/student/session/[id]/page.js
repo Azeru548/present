@@ -4,7 +4,12 @@ import { useParams, useRouter } from 'next/navigation';
 import { useRequireRole } from '@/lib/useRequireRole';
 import { getSession, markAttendance, hasMarkedAttendance } from '@/lib/firestore';
 import { isSessionOver, formatWindow } from '@/lib/session';
-import { getCurrentPosition, isWithinRange, assertUsableLocation } from '@/lib/geo';
+import {
+  getCurrentPosition,
+  evaluateProximity,
+  assertUsableLocation,
+  MAX_MARK_ACCURACY_M,
+} from '@/lib/geo';
 import { authenticateFace, loadModels, probeFrame, stopCamera } from '@/lib/face';
 import { friendlyError } from '@/lib/errors';
 import Loading from '@/components/Loading';
@@ -22,6 +27,8 @@ export default function SessionAttendance() {
   const [deniedReason, setDeniedReason] = useState(''); // profile | mismatch
   const [geoResult, setGeoResult] = useState(null);
   const [faceResult, setFaceResult] = useState(null);
+  const [livenessHint, setLivenessHint] = useState('');
+  const [livenessActive, setLivenessActive] = useState(false);
   const [faceScanning, setFaceScanning] = useState(false);
   const [modelProgress, setModelProgress] = useState(null); // null = not loading, 0-100 while loading
   const [scanStatus, setScanStatus] = useState('');
@@ -92,13 +99,27 @@ export default function SessionAttendance() {
             setGeoHint(`Checking location… ±${Math.round(sample.accuracy)}m`),
         })
       );
-      const result = isWithinRange(pos, session.location, session.location.radius);
+      const result = evaluateProximity(
+        pos,
+        session.location,
+        session.location.radius
+      );
       setGeoResult(result);
+
+      // A coarse fix cannot honestly place anyone inside a small radius, so it
+      // is refused instead of being credited with a huge uncertainty pad.
+      if (!result.reliable) {
+        setError(
+          `Your GPS fix is only accurate to ±${result.accuracy}m (we need ±${MAX_MARK_ACCURACY_M}m or better). Step outside or near a window, switch on precise location, then try again.`
+        );
+        return;
+      }
+
       if (result.within) {
         setStep('face');
       } else {
         setError(
-          `About ${result.distance}m from the class pin (±${result.accuracy}m). You need to be within about ${result.allowed}m.`
+          `You are about ${result.distance}m from the class pin (±${result.accuracy}m). You need to be within ${result.radius}m of it.`
         );
       }
     } catch (err) {
@@ -137,6 +158,9 @@ export default function SessionAttendance() {
   function friendlyFaceError(err) {
     const msg = err?.message || '';
     const name = err?.name || '';
+    if (msg.startsWith('Liveness check failed')) {
+      return `${msg} If you were holding a photo or a screen, check in with your own face.`;
+    }
     if (msg.includes('No enrolled face')) {
       return 'You have not enrolled your face yet. Please enroll from your dashboard before marking attendance.';
     }
@@ -186,12 +210,28 @@ export default function SessionAttendance() {
       if (video) video.srcObject = null;
     };
 
+    setLivenessActive(true);
+    setLivenessHint('');
+
     (async () => {
       try {
-        const result = await authenticateFace(user.uid, video);
+        // Liveness runs first inside authenticateFace: a photo or a frozen
+        // screen cannot turn or move, so it is rejected before any descriptor
+        // is compared.
+        const result = await authenticateFace(user.uid, video, {
+          onStep: ({ action }) => {
+            if (!cancelled) setLivenessHint(action?.label || '');
+          },
+        });
         if (cancelled) return;
         releaseStream();
-        setFaceResult({ verified: true, distance: result.distance });
+        setLivenessActive(false);
+        setLivenessHint('');
+        setFaceResult({
+          verified: true,
+          distance: result.distance,
+          liveness: result.liveness,
+        });
         // Re-check after the (multi-second) scan: the window may have elapsed
         // while the face was being matched.
         if (isSessionOver(session)) {
@@ -210,6 +250,8 @@ export default function SessionAttendance() {
         if (!cancelled) setStep('done');
       } catch (err) {
         releaseStream();
+        setLivenessActive(false);
+        setLivenessHint('');
         if (!cancelled) {
           setFaceScanning(false);
           setError(friendlyFaceError(err));
@@ -226,7 +268,9 @@ export default function SessionAttendance() {
   }, [step, faceScanning, id, user?.uid, session, userData?.name, userData?.email, user?.displayName, user?.email]);
 
   useEffect(() => {
-    if (step !== 'face' || !faceScanning) return;
+    // The liveness loop drives its own detection; running the guidance poll at
+    // the same time would queue behind it and both would slow down.
+    if (step !== 'face' || !faceScanning || livenessActive) return;
     let cancelled = false;
     let timer = null;
     const poll = async () => {
@@ -242,7 +286,7 @@ export default function SessionAttendance() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [step, faceScanning]);
+  }, [step, faceScanning, livenessActive]);
 
   function scanStatusText(result) {
     switch (result?.status) {
@@ -403,9 +447,11 @@ export default function SessionAttendance() {
                 <div>
                   <p className={styles.verifyLabel}>Step 1 · Verify your location</p>
                   <p className={styles.verifyText}>
-                    Confirm you are near the classroom pin the lecturer placed
-                    (about <b>{session.location.radius}m</b>, plus your phone’s
-                    GPS uncertainty).
+                    Confirm you are near the classroom pin the lecturer placed.
+                    You must be within <b>{session.location.radius}m</b>. Your
+                    phone’s GPS uncertainty is taken into account, but only up to
+                    half that radius, and a fix worse than ±
+                    {MAX_MARK_ACCURACY_M}m is refused.
                   </p>
                   {formatWindow(session) && (
                     <p className={styles.verifyText}>
@@ -497,13 +543,17 @@ export default function SessionAttendance() {
                   </div>
                   <div className={styles.scanPill}>
                     <span className={styles.spinnerSmall} aria-hidden="true" />
-                    <span className={styles.scanText}>Scanning your face...</span>
+                    <span className={styles.scanText}>
+                      {livenessHint || 'Scanning your face...'}
+                    </span>
                   </div>
                   {scanStatus ? (
                     <p className={styles.scanOverlayWarn}>{scanStatus}</p>
                   ) : (
                     <p className={styles.scanOverlay}>
-                      Keep your face inside the reticle and stay still.
+                      {livenessHint
+                        ? 'Do it clearly and slowly — a photo or a still screen cannot.'
+                        : 'Keep your face inside the reticle and stay still.'}
                     </p>
                   )}
                 </div>
@@ -541,6 +591,10 @@ export default function SessionAttendance() {
                 {geoResult && (
                   <span>Location · {geoResult.distance}m from class</span>
                 )}
+                {Array.isArray(faceResult?.liveness) &&
+                  faceResult.liveness.length > 0 && (
+                    <span>Liveness · {faceResult.liveness.join(' + ')}</span>
+                  )}
               </div>
               <button
                 className="btn-primary"
