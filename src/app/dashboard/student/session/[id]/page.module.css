@@ -198,7 +198,7 @@
 
 .reticle {
   position: relative;
-  height: 62%;
+  height: 80%;
   aspect-ratio: 3 / 4;
 }
 
@@ -206,38 +206,38 @@
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  border: 2px solid rgba(228, 241, 233, 0.5);
+  border: 2px solid rgba(143, 224, 180, 0.95);
 }
 
 .tick {
   position: absolute;
-  width: 15px;
-  height: 15px;
+  width: 17px;
+  height: 17px;
   border: 0;
 }
 .tickTL {
-  top: -6px;
-  left: -6px;
-  border-top: 3px solid #8fe0b4;
-  border-left: 3px solid #8fe0b4;
+  top: -8px;
+  left: -8px;
+  border-top: 4px solid #8fe0b4;
+  border-left: 4px solid #8fe0b4;
 }
 .tickTR {
-  top: -6px;
-  right: -6px;
-  border-top: 3px solid #8fe0b4;
-  border-right: 3px solid #8fe0b4;
+  top: -8px;
+  right: -8px;
+  border-top: 4px solid #8fe0b4;
+  border-right: 4px solid #8fe0b4;
 }
 .tickBL {
-  bottom: -6px;
-  left: -6px;
-  border-bottom: 3px solid #8fe0b4;
-  border-left: 3px solid #8fe0b4;
+  bottom: -8px;
+  left: -8px;
+  border-bottom: 4px solid #8fe0b4;
+  border-left: 4px solid #8fe0b4;
 }
 .tickBR {
-  bottom: -6px;
-  right: -6px;
-  border-bottom: 3px solid #8fe0b4;
-  border-right: 3px solid #8fe0b4;
+  bottom: -8px;
+  right: -8px;
+  border-bottom: 4px solid #8fe0b4;
+  border-right: 4px solid #8fe0b4;
 }
 
 .scanline {
@@ -261,7 +261,8 @@
   gap: 10px;
   padding: 10px 18px;
   border-radius: var(--radius-full);
-  background: rgba(11, 44, 31, 0.78);
+  background: rgba(8, 32, 24, 0.9);
+  border: 1px solid rgba(143, 224, 180, 0.4);
   backdrop-filter: blur(4px);
   -webkit-backdrop-filter: blur(4px);
   white-space: nowrap;
@@ -300,19 +301,19 @@
 .scanOverlay,
 .scanOverlayWarn {
   position: absolute;
-  left: 0;
-  right: 0;
   top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
   text-align: center;
   font-size: 0.8rem;
   font-weight: 600;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+  color: #fff;
+  background: rgba(6, 24, 17, 0.9);
+  border: 1px solid rgba(143, 224, 180, 0.45);
+  border-radius: var(--radius-full);
+  padding: 8px 16px;
   pointer-events: none;
-  padding: 0 12px;
-}
-
-.scanOverlay {
-  color: rgba(255, 255, 255, 0.9);
 }
 
 .scanOverlayWarn {
