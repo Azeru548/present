@@ -85,6 +85,16 @@ So it raises the bar from *a photo you already have* to *a recording of the pers
 
 **Lecturer accounts are self-service.** Anyone can register as a lecturer and create sessions. They can no longer read other lecturers' data, but should be gated (invite code, allowlist, or admin-set role) before real deployment.
 
+### Testing the rules
+
+`npm run test:rules` boots the Firestore emulator and runs 30 assertions as four simulated identities (two students, two lecturers), covering profile privacy, self-promotion, session ownership, the attendance time window and identity re-checks, and descriptor privacy. It needs Java and no Firebase project or credentials.
+
+```bash
+npm run test:rules
+```
+
+The emulator labels some expected denials as `evaluation error` instead of a clean `false`; that is its deny-explanation pass reading `resource` without a document bound. The request is still denied, which is what the tests assert.
+
 ## Getting Started
 
 ```bash

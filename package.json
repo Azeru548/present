@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint ."
+    "lint": "eslint .",
+    "test:rules": "npx --yes firebase-tools@latest emulators:exec --only firestore --project demo-present \"node --test tests/rules\""
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.0.1",
@@ -19,6 +20,7 @@
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.7",
+    "@firebase/rules-unit-testing": "^4.0.1",
     "eslint": "^9.39.5",
     "eslint-config-next": "^15.5.22"
   }
