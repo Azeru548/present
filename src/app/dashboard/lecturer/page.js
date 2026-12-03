@@ -1,8 +1,15 @@
 'use client';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRequireRole } from '@/lib/useRequireRole';
-import { getLecturerSessions, closeSession } from '@/lib/firestore';
+import {
+  subscribeToLecturerSessions,
+  subscribeToSessionAttendance,
+  closeSession,
+  closeExpiredSessions,
+} from '@/lib/firestore';
+import { isSessionOver, formatWindow, minutesLeft } from '@/lib/session';
+import { friendlyError } from '@/lib/errors';
 import AttendanceTable from '@/components/AttendanceTable';
 import Loading from '@/components/Loading';
 import PageHeader from '@/components/PageHeader';
@@ -16,38 +23,68 @@ export default function LecturerDashboard() {
   const { user, ready } = useRequireRole('lecturer');
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [selectedSession, setSelectedSession] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
   const [attendance, setAttendance] = useState([]);
   const [attLoading, setAttLoading] = useState(false);
+  const [attError, setAttError] = useState('');
+  const [error, setError] = useState('');
+  const sweptRef = useRef(new Set());
 
+  const selectedSession = sessions.find((s) => s.id === selectedId) || null;
+
+  // Live session list. Sessions whose window elapsed are closed once so the
+  // badge and the rule state agree; the dedupe set stops a write/snapshot loop.
   useEffect(() => {
-    if (!ready) return;
-    loadSessions();
+    if (!ready) return undefined;
+    const unsub = subscribeToLecturerSessions(
+      user.uid,
+      (data) => {
+        setSessions(data);
+        setLoading(false);
+        const stale = data.filter(
+          (s) => s.isActive && isSessionOver(s) && !sweptRef.current.has(s.id)
+        );
+        if (stale.length) {
+          stale.forEach((s) => sweptRef.current.add(s.id));
+          closeExpiredSessions(stale).catch(() => {});
+        }
+      },
+      (err) => {
+        setError(friendlyError(err, 'Could not load your sessions. Check your connection.'));
+        setLoading(false);
+      }
+    );
+    return unsub;
   }, [ready, user]);
 
-  async function loadSessions() {
-    setLoading(true);
-    const data = await getLecturerSessions(user.uid);
-    setSessions(data);
-    setLoading(false);
-  }
+  // Live roster for the selected session.
+  useEffect(() => {
+    if (!selectedId) {
+      setAttendance([]);
+      return undefined;
+    }
+    setAttLoading(true);
+    setAttError('');
+    const unsub = subscribeToSessionAttendance(
+      selectedId,
+      (rows) => {
+        setAttendance(rows);
+        setAttLoading(false);
+      },
+      (err) => {
+        setAttError(friendlyError(err, 'Could not load this roster. Check your connection.'));
+        setAttLoading(false);
+      }
+    );
+    return unsub;
+  }, [selectedId]);
 
   async function handleClose(sessionId) {
-    await closeSession(sessionId);
-    loadSessions();
-    if (selectedSession?.id === sessionId) {
-      setSelectedSession(null);
-      setAttendance([]);
+    try {
+      await closeSession(sessionId);
+    } catch (err) {
+      setError(friendlyError(err, 'Could not close this session. Try again.'));
     }
-  }
-
-  async function viewAttendance(session) {
-    setSelectedSession(session);
-    setAttLoading(true);
-    const { getSessionAttendance } = await import('@/lib/firestore');
-    const records = await getSessionAttendance(session.id);
-    setAttendance(records);
-    setAttLoading(false);
   }
 
   function exportCsv() {
@@ -97,6 +134,8 @@ export default function LecturerDashboard() {
         ]}
       />
 
+      {error && <p className="error">{error}</p>}
+
       {sessions.length === 0 ? (
         <EmptyState
           icon="plus"
@@ -109,21 +148,30 @@ export default function LecturerDashboard() {
             <h2 className="subtitle">Your Sessions</h2>
             <div className={styles.sessionList}>
               {sessions.map((s, i) => {
-                const tags = [
-                  s.level && `${s.level} Level`,
-                  s.department,
-                ].filter(Boolean);
+                const tags = [s.level && `${s.level} Level`, s.department].filter(Boolean);
+                const over = isSessionOver(s);
+                const ends = formatWindow(s);
+                const left = minutesLeft(s);
                 return (
                   <SessionRow
                     key={s.id}
                     title={s.title}
                     meta={s.course}
                     tags={tags}
-                    active={selectedSession?.id === s.id}
-                    onClick={() => viewAttendance(s)}
+                    note={
+                      over
+                        ? ends
+                          ? `Window closed at ${ends}`
+                          : 'Window closed'
+                        : left > 0
+                          ? `Open · closes ${ends || 'soon'} (${left} min left)`
+                          : 'Open'
+                    }
+                    active={selectedId === s.id}
+                    onClick={() => setSelectedId(s.id)}
                     trailing={
-                      <StatusBadge tone={s.isActive ? 'active' : 'closed'}>
-                        {s.isActive ? 'Active' : 'Closed'}
+                      <StatusBadge tone={over ? 'closed' : 'active'}>
+                        {over ? 'Closed' : 'Active'}
                       </StatusBadge>
                     }
                     delay={i * 50}
@@ -152,7 +200,7 @@ export default function LecturerDashboard() {
               )}
             </div>
 
-            {selectedSession && selectedSession.isActive && (
+            {selectedSession && !isSessionOver(selectedSession) && (
               <button
                 className="btn-danger"
                 style={{ marginBottom: 12 }}
@@ -163,7 +211,10 @@ export default function LecturerDashboard() {
             )}
 
             {selectedSession ? (
-              <AttendanceTable records={attendance} loading={attLoading} />
+              <>
+                {attError && <p className="error">{attError}</p>}
+                <AttendanceTable records={attendance} loading={attLoading} />
+              </>
             ) : (
               <div className={styles.selectHint}>
                 <p>Select a session to view its attendance.</p>
