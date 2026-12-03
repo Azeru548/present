@@ -77,6 +77,19 @@ async function allNetsLoaded() {
 let lastLandmarkTs = 0;
 let detectionWarned = 0;
 
+// MediaPipe's VIDEO landmarker is not reentrant: the UI poll (probeFrame) and
+// the capture loop (captureDescriptor) both call detectForVideo, and running
+// them concurrently corrupts the graph state. Serialise every detection.
+let detectChain = Promise.resolve();
+function runExclusive(fn) {
+  const next = detectChain.then(fn, fn);
+  detectChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
 // MediaPipe's WASM/TFLite runtime logs routine messages (e.g. "INFO: Created
 // TensorFlow Lite XNNPACK delegate for CPU.") through the console, which
 // Next.js surfaces as a red error overlay. These are benign. We install this
@@ -156,14 +169,13 @@ async function detectFaceRect(video) {
   lastLandmarkTs = ts;
   let result;
   try {
-    result = lm.detectForVideo(video, ts);
+    result = await runExclusive(() => lm.detectForVideo(video, ts));
   } catch (err) {
     // Report once (console.warn, not error, so it never triggers the dev
     // overlay) — if this ever happens repeatedly it means MediaPipe can't
     // run inference on this device and the fallback path needs attention.
     if (detectionWarned < 3) {
       detectionWarned += 1;
-      // eslint-disable-next-line no-console
       console.warn('face.js: MediaPipe detectForVideo failed:', err?.message || err);
     }
     return null;
@@ -190,7 +202,6 @@ async function detectFaceRect(video) {
     // One-time warn: landmarks came back but produced a degenerate box.
     if (detectionWarned < 3) {
       detectionWarned += 1;
-      // eslint-disable-next-line no-console
       console.warn(`face.js: degenerate face box (${pts.length} landmarks).`);
     }
     return null;
