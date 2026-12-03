@@ -32,14 +32,21 @@ service cloud.firestore {
       return hasRole('student');
     }
 
+    // Only the lecturer who owns a session may read its roster or write it.
+    function ownsSession(sessionId) {
+      return isSignedIn()
+        && exists(sessionPath(sessionId))
+        && get(sessionPath(sessionId)).data.lecturerId == request.auth.uid;
+    }
+
     // --------------------------------------------------------------------------
     // users/{uid}
     // Created at register / first Google sign-in.
-    // Students later update level, department, faceEnrolled.
-    // Lecturers read a student's name/email when viewing a session roster.
+    // Readable only by its owner: lecturer rosters use the identity copied onto
+    // each attendance row, so no cross-user profile reads are needed.
     // --------------------------------------------------------------------------
     match /users/{userId} {
-      allow get: if isSelf(userId) || isLecturer();
+      allow get: if isSelf(userId);
       allow list: if false;
 
       allow create: if isSelf(userId)
@@ -79,9 +86,10 @@ service cloud.firestore {
 
     // --------------------------------------------------------------------------
     // sessions/{sessionId}
-    // Lecturers create sessions (GPS anchor + radius + window).
-    // Signed-in students list live / past sessions for their dashboard.
-    // Only the owning lecturer can close the attendance window.
+    // Lecturers create sessions (GPS anchor + radius + end timestamp).
+    // Signed-in users list them; note that level/department filtering is a
+    // client concern, because Firestore rules cannot filter a query.
+    // Only the owning lecturer can close or delete.
     // --------------------------------------------------------------------------
     match /sessions/{sessionId} {
       allow read: if isSignedIn();
@@ -114,7 +122,9 @@ service cloud.firestore {
         && request.resource.data.durationMinutes is number
         && request.resource.data.durationMinutes >= 5
         && request.resource.data.durationMinutes <= 1440
-        && request.resource.data.endTime is string
+        // Stored as a Timestamp so the attendance window can be enforced here.
+        && request.resource.data.endTime is timestamp
+        && request.resource.data.endTime > request.time
         && request.resource.data.createdAt is timestamp
         && (!('level' in request.resource.data)
             || request.resource.data.level == null
@@ -140,9 +150,10 @@ service cloud.firestore {
 
     // --------------------------------------------------------------------------
     // attendance/{sessionId}_{studentId}
-    // Students create their own mark once while the session is active.
-    // Students query their own rows; lecturers query a session roster.
-    // get() must work when the doc does not exist yet (hasMarkedAttendance).
+    // Students create their own mark once, and only while the session is both
+    // active AND inside its time window. Student name/email are copied from the
+    // student's profile and re-checked here, so a lecturer roster needs one
+    // query and can never contain a forged identity.
     // --------------------------------------------------------------------------
     match /attendance/{attendanceId} {
       function isOwnAttendanceId() {
@@ -152,7 +163,8 @@ service cloud.firestore {
 
       function activeSession(sessionId) {
         return exists(sessionPath(sessionId))
-          && get(sessionPath(sessionId)).data.isActive == true;
+          && get(sessionPath(sessionId)).data.isActive == true
+          && request.time < get(sessionPath(sessionId)).data.endTime;
       }
 
       function studentEligible(sessionId) {
@@ -162,19 +174,25 @@ service cloud.firestore {
           && (!('department' in s) || s.department == null || s.department == u.department);
       }
 
-      allow get: if isSignedIn() && (isOwnAttendanceId() || isLecturer());
+      allow get: if isSignedIn() && isOwnAttendanceId();
 
       allow list: if isSignedIn() && (
-        resource.data.studentId == request.auth.uid || isLecturer()
+        resource.data.studentId == request.auth.uid
+        || (isLecturer() && ownsSession(resource.data.sessionId))
       );
 
       allow create: if isStudent()
         && request.resource.data.keys().hasOnly([
-          'sessionId', 'studentId', 'geoVerified', 'faceVerified', 'timestamp'
+          'sessionId', 'studentId', 'studentName', 'studentEmail',
+          'geoVerified', 'faceVerified', 'timestamp'
         ])
         && request.resource.data.studentId == request.auth.uid
         && attendanceId == request.resource.data.sessionId + '_' + request.auth.uid
         && request.resource.data.sessionId is string
+        && request.resource.data.studentName is string
+        && request.resource.data.studentName == get(userPath()).data.name
+        && request.resource.data.studentEmail is string
+        && request.resource.data.studentEmail == get(userPath()).data.email
         && request.resource.data.geoVerified == true
         && request.resource.data.faceVerified == true
         && request.resource.data.timestamp is timestamp

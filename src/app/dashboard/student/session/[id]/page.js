@@ -3,6 +3,7 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { useRequireRole } from '@/lib/useRequireRole';
 import { getSession, markAttendance, hasMarkedAttendance } from '@/lib/firestore';
+import { isSessionOver, formatWindow } from '@/lib/session';
 import { getCurrentPosition, isWithinRange, assertUsableLocation } from '@/lib/geo';
 import { authenticateFace, loadModels, probeFrame, stopCamera } from '@/lib/face';
 import { friendlyError } from '@/lib/errors';
@@ -16,7 +17,6 @@ export default function SessionAttendance() {
   const { id } = useParams();
   const { user, userData, ready } = useRequireRole('student');
   const videoRef = useRef(null);
-  const streamRef = useRef(null);
   const [session, setSession] = useState(null);
   const [step, setStep] = useState('loading'); // loading | geo | face | done | denied | error
   const [deniedReason, setDeniedReason] = useState(''); // profile | mismatch
@@ -44,6 +44,14 @@ export default function SessionAttendance() {
         return;
       }
       setSession(s);
+
+      // The window is enforced in Firestore rules as well; this check exists so
+      // the student sees why instead of a permission error.
+      if (isSessionOver(s)) {
+        setError('The attendance window for this session has closed.');
+        setStep('error');
+        return;
+      }
 
       const { level, department } = userData || {};
       const requiresProfile = (s.level && !level) || (s.department && !department);
@@ -105,6 +113,10 @@ export default function SessionAttendance() {
 
   function handleFaceCheck() {
     setError('');
+    if (isSessionOver(session)) {
+      setError('The attendance window for this session has closed.');
+      return;
+    }
     setModelProgress(0);
     (async () => {
       try {
@@ -146,6 +158,9 @@ export default function SessionAttendance() {
     if (msg.includes('does not match')) {
       return 'Your face does not match the one on file. If you look different now, update your face enrollment from your dashboard.';
     }
+    if (msg.includes('window') || msg.includes('has closed')) {
+      return msg;
+    }
     if (name === 'NotAllowedError' || msg.toLowerCase().includes('denied')) {
       return 'Camera permission was denied. Please allow camera access in your browser, then try again.';
     }
@@ -163,19 +178,38 @@ export default function SessionAttendance() {
   useEffect(() => {
     if (step !== 'face' || !faceScanning) return;
     let cancelled = false;
+    // Capture the element for this run: the ref may be cleared before the
+    // cleanup executes, and the stream is attached to this exact node.
+    const video = videoRef.current;
+    const releaseStream = () => {
+      stopCamera(video?.srcObject);
+      if (video) video.srcObject = null;
+    };
 
     (async () => {
       try {
-        const result = await authenticateFace(user.uid, videoRef.current);
+        const result = await authenticateFace(user.uid, video);
         if (cancelled) return;
-        stopCamera(streamRef.current);
-        streamRef.current = null;
+        releaseStream();
         setFaceResult({ verified: true, distance: result.distance });
-        await markAttendance(id, user.uid, true, true);
+        // Re-check after the (multi-second) scan: the window may have elapsed
+        // while the face was being matched.
+        if (isSessionOver(session)) {
+          throw new Error(
+            'The attendance window closed before your mark was saved. Ask your lecturer to reopen the session.'
+          );
+        }
+        await markAttendance(
+          id,
+          user.uid,
+          userData?.name || user?.displayName || '',
+          userData?.email || user?.email || '',
+          true,
+          true
+        );
         if (!cancelled) setStep('done');
       } catch (err) {
-        stopCamera(streamRef.current);
-        streamRef.current = null;
+        releaseStream();
         if (!cancelled) {
           setFaceScanning(false);
           setError(friendlyFaceError(err));
@@ -185,10 +219,11 @@ export default function SessionAttendance() {
 
     return () => {
       cancelled = true;
-      stopCamera(streamRef.current);
-      streamRef.current = null;
+      // authenticateFace attaches the stream to the video element, so release
+      // it from there on unmount — otherwise the camera can stay on.
+      releaseStream();
     };
-  }, [step, faceScanning, id, user?.uid]);
+  }, [step, faceScanning, id, user?.uid, session, userData?.name, userData?.email, user?.displayName, user?.email]);
 
   useEffect(() => {
     if (step !== 'face' || !faceScanning) return;
@@ -372,6 +407,11 @@ export default function SessionAttendance() {
                     (about <b>{session.location.radius}m</b>, plus your phone’s
                     GPS uncertainty).
                   </p>
+                  {formatWindow(session) && (
+                    <p className={styles.verifyText}>
+                      Window closes at <b>{formatWindow(session)}</b>.
+                    </p>
+                  )}
                 </div>
               </div>
               {geoHint && !error && (

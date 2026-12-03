@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRequireRole } from '@/lib/useRequireRole';
 import { getAllSessions, getStudentAttendanceIds } from '@/lib/firestore';
+import { isSessionOver, sessionEndMillis } from '@/lib/session';
 import { friendlyError } from '@/lib/errors';
 import Loading from '@/components/Loading';
 import Icon from '@/components/Icon';
@@ -10,22 +11,21 @@ import styles from './page.module.css';
 
 function sessionStatus(session, marked) {
   if (marked) return 'present';
-  const ended =
-    session.isActive === false ||
-    (session.endTime && new Date(session.endTime).getTime() < Date.now());
-  return ended ? 'missed' : 'ongoing';
+  return isSessionOver(session) ? 'missed' : 'ongoing';
 }
 
 function sessionDate(session) {
-  if (session.endTime) {
-    return new Date(session.endTime).toLocaleDateString(undefined, {
-      day: 'numeric',
-      month: 'short',
-      year: 'numeric',
-    });
-  }
-  const created = session.createdAt?.toDate?.();
-  return created ? created.toLocaleDateString() : 'N/A';
+  // endTime is a Firestore Timestamp; sessionEndMillis also accepts legacy
+  // ISO strings. Fall back to the creation date when no window was stored.
+  const end = sessionEndMillis(session);
+  const date = Number.isFinite(end) ? new Date(end) : session.createdAt?.toDate?.();
+  return date
+    ? date.toLocaleDateString(undefined, {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      })
+    : 'N/A';
 }
 
 const STATUS = {

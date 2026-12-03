@@ -43,8 +43,8 @@ export default function CreateSession() {
           'Confirm the pin is on the classroom before creating the session.'
         );
       }
-      const endTime = new Date(Date.now() + duration * 60000).toISOString();
-
+      // createSession derives endTime from durationMinutes as a Firestore
+      // Timestamp so the stored window always matches the chosen duration.
       await createSession({
         title: title.trim(),
         course: course.trim(),
@@ -59,7 +59,6 @@ export default function CreateSession() {
           source: 'map',
         },
         durationMinutes: Number(duration),
-        endTime,
       });
 
       setSuccess('Session created! Redirecting...');
@@ -92,6 +91,7 @@ export default function CreateSession() {
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 required
+                maxLength={200}
               />
             </div>
             <div className="form-group">
@@ -101,6 +101,7 @@ export default function CreateSession() {
                 value={course}
                 onChange={(e) => setCourse(e.target.value)}
                 required
+                maxLength={120}
               />
             </div>
           </div>
@@ -113,10 +114,11 @@ export default function CreateSession() {
                 value={radius}
                 onChange={(e) => setRadius(e.target.value)}
                 min={10}
+                max={10000}
                 required
               />
               <p className={styles.hint}>
-                Default 50 m around the pin you place on the map.
+                Default 50 m around the pin you place on the map (10–10,000 m).
               </p>
             </div>
             <div className="form-group">
@@ -126,9 +128,12 @@ export default function CreateSession() {
                 value={duration}
                 onChange={(e) => setDuration(e.target.value)}
                 min={5}
+                max={1440}
                 required
               />
-              <p className={styles.hint}>Window is auto-closed afterwards.</p>
+              <p className={styles.hint}>
+                Students can only mark until this window ends (5–1,440 min).
+              </p>
             </div>
           </div>
 
@@ -148,6 +153,7 @@ export default function CreateSession() {
               placeholder="e.g. Block B, Room 204, Engineering Building"
               value={locationNote}
               onChange={(e) => setLocationNote(e.target.value)}
+              maxLength={200}
             />
           </div>
 
