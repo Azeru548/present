@@ -14,10 +14,16 @@ export function useRequireRole(requiredRole) {
       router.replace(loginPath(requiredRole));
       return;
     }
+    // Signed in but the profile could not be resolved: send the user somewhere
+    // that can explain the problem and retry, instead of hanging on a spinner.
+    if (auth.profileState === 'missing' || auth.profileState === 'error') {
+      router.replace('/account-recovery');
+      return;
+    }
     if (auth.role && auth.role !== requiredRole) {
       router.replace(dashboardPath(auth.role));
     }
-  }, [auth.loading, auth.user, auth.role, requiredRole, router]);
+  }, [auth.loading, auth.user, auth.role, auth.profileState, requiredRole, router]);
 
   return {
     ...auth,

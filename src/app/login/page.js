@@ -8,13 +8,17 @@ import Loading from '@/components/Loading';
 import Icon from '@/components/Icon';
 
 export default function LoginChooser() {
-  const { user, role, loading } = useAuth();
+  const { user, role, loading, profileState } = useAuth();
   const router = useRouter();
 
   useEffect(() => {
-    if (loading || !user || !role) return;
-    router.replace(dashboardPath(role));
-  }, [user, role, loading, router]);
+    if (loading) return;
+    if (user && profileState !== 'ready') {
+      router.replace('/account-recovery');
+      return;
+    }
+    if (user && role) router.replace(dashboardPath(role));
+  }, [user, role, loading, profileState, router]);
 
   if (loading) return <Loading text="Checking session..." />;
   if (user && role) return <Loading text="Redirecting..." />;

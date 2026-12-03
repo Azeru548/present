@@ -6,42 +6,65 @@ import { getUserData, getUserDataWithRetry } from '@/lib/auth';
 
 const AuthContext = createContext(null);
 
+// profileState:
+//   loading    – auth resolved, profile fetch in flight
+//   ready      – signed in with a role
+//   missing    – signed in, but no profile document / no role on it
+//   error      – signed in, profile read failed for a transient reason
+//   anonymous  – signed out
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [role, setRole] = useState(null);
   const [userData, setUserData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [profileState, setProfileState] = useState('loading');
 
   useEffect(() => {
-    import('@/lib/face')
-      .then(({ loadModels }) => loadModels())
-      .catch(() => {});
-
+    // Face models are loaded on demand by the face flows (enrollment and
+    // check-in). Never pull several MB of weights for a signed-out visitor.
     if (!auth) {
       setLoading(false);
+      setProfileState('anonymous');
       return undefined;
     }
 
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
-      // Stay in the loading state until the Firestore profile is resolved.
-      // Otherwise pages see `user` with `role === null` and bounce
-      // login <-> dashboard in a loop.
       setLoading(true);
       try {
         if (!firebaseUser) {
           setUser(null);
           setRole(null);
           setUserData(null);
+          setProfileState('anonymous');
           return;
         }
         setUser(firebaseUser);
-        const data = await getUserDataWithRetry(firebaseUser.uid);
+        setProfileState('loading');
+
+        // getUserDataWithRetry throws on a read failure; distinguish that from
+        // a profile that genuinely does not exist so the UI can offer recovery
+        // instead of spinning forever.
+        let data;
+        try {
+          data = await getUserDataWithRetry(firebaseUser.uid);
+        } catch {
+          try {
+            data = await getUserData(firebaseUser.uid);
+          } catch {
+            setProfileState('error');
+            return;
+          }
+        }
+
         if (data?.role) {
           setUserData(data);
           setRole(data.role);
+          setProfileState('ready');
+        } else {
+          setUserData(data || null);
+          setRole(null);
+          setProfileState('missing');
         }
-        // If the profile is still missing, do not overwrite a role that
-        // register/login just wrote via refreshUserData.
       } finally {
         setLoading(false);
       }
@@ -50,15 +73,22 @@ export function AuthProvider({ children }) {
   }, []);
 
   const refreshUserData = useCallback(async () => {
-    if (!auth?.currentUser) return;
-    const d = await getUserDataWithRetry(auth.currentUser.uid);
-    setUserData(d);
-    setRole(d?.role || null);
+    if (!auth?.currentUser) return null;
+    try {
+      const d = await getUserDataWithRetry(auth.currentUser.uid);
+      setUserData(d);
+      setRole(d?.role || null);
+      setProfileState(d?.role ? 'ready' : 'missing');
+      return d;
+    } catch {
+      setProfileState('error');
+      return null;
+    }
   }, []);
 
   return (
     <AuthContext.Provider
-      value={{ user, role, userData, loading, refreshUserData }}
+      value={{ user, role, userData, loading, profileState, refreshUserData }}
     >
       {children}
     </AuthContext.Provider>

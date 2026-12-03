@@ -14,12 +14,16 @@ export default function StudentLogin() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const router = useRouter();
-  const { user, role, loading } = useAuth();
+  const { user, role, loading, profileState } = useAuth();
 
   useEffect(() => {
-    if (loading || !user || !role) return;
-    router.replace(dashboardPath(role));
-  }, [user, role, loading, router]);
+    if (loading) return;
+    if (user && profileState !== 'ready') {
+      router.replace('/account-recovery');
+      return;
+    }
+    if (user && role) router.replace(dashboardPath(role));
+  }, [user, role, loading, profileState, router]);
 
   if (loading) return <Loading text="Checking session..." />;
   if (user && role) return <Loading text="Redirecting..." />;
